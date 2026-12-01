@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Nuxt build artifacts
+.nuxt/
+.output/
+.data/
+dist/
+
+# Local data / env
+data/
+.env
+
+# Logs
+*.log

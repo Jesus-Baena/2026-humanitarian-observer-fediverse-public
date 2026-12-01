@@ -1,0 +1,20 @@
+services:
+  web:
+    image: ghcr.io/jesus-baena/humanitarian-observer-admin:latest
+    env_file: .env
+    ports:
+      - "3000:3000"
+    volumes:
+      - admin_data:/app/data
+    networks:
+      - public
+      - storage-internal
+
+volumes:
+  admin_data:
+
+networks:
+  public:
+    external: true
+  storage-internal:
+    external: true

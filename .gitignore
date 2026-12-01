@@ -1,0 +1,40 @@
+# Credentials — never commit real secrets
+bot/.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyc
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Editor
+.idea/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+.env
+
+# Secret references and local tooling — never publish
+.env.refs
+**/.env.refs
+.env.*
+!.env.example
+CLAUDE.md
+.claude/
+
+# Keys and data dumps
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+gha_*
+*_rows.sql
+.tmp_restore_rows/

@@ -1,0 +1,17 @@
+services:
+  bot:
+    build: .
+    image: humanitarian-observer-bot:latest
+    env_file: .env
+    networks:
+      - mastodon-net
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  mastodon-net:
+    external: true

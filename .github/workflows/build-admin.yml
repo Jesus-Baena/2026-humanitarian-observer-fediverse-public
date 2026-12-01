@@ -1,0 +1,220 @@
+name: Build, Push, and Deploy Admin image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'admin/**'
+      - '.github/workflows/build-admin.yml'
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: jesus-baena/humanitarian-observer-admin
+  SWARM_SERVICE: admin_web
+
+jobs:
+  build-and-push:
+    # Images are built and deployed from the private deployment repository only,
+    # so forks and the public mirror never push to the production image names.
+    if: github.repository == 'Jesus-Baena/2026-humanitarian-observer-fediverse'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: ./admin
+          file: ./admin/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-swarm:
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Resolve deploy secrets
+        id: resolve
+        env:
+          SWARM_HOST: ${{ secrets.SWARM_HOST }}
+          SWARM_MANAGER_HOST: ${{ secrets.SWARM_MANAGER_HOST }}
+          SWARM_USER: ${{ secrets.SWARM_USER }}
+          SWARM_SSH_USER: ${{ secrets.SWARM_SSH_USER }}
+          SWARM_SSH_PORT: ${{ secrets.SWARM_SSH_PORT }}
+          SWARM_PORT: ${{ secrets.SWARM_PORT }}
+          SWARM_SSH_PRIVATE_KEY: ${{ secrets.SWARM_SSH_PRIVATE_KEY }}
+          SWARM_SSH_KEY: ${{ secrets.SWARM_SSH_KEY }}
+          SWARM_SSH_PRIVATE_KEY_B64: ${{ secrets.SWARM_SSH_PRIVATE_KEY_B64 }}
+          SWARM_SSH_KEY_B64: ${{ secrets.SWARM_SSH_KEY_B64 }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+        run: |
+          HOST="${SWARM_MANAGER_HOST:-$SWARM_HOST}"
+          USER="${SWARM_SSH_USER:-$SWARM_USER}"
+          PORT="${SWARM_SSH_PORT:-${SWARM_PORT:-22}}"
+          KEY="${SWARM_SSH_KEY:-$SWARM_SSH_PRIVATE_KEY}"
+          KEY_B64="${SWARM_SSH_PRIVATE_KEY_B64:-$SWARM_SSH_KEY_B64}"
+          TAILSCALE_KEY="${TS_OAUTH_SECRET:-${TS_AUTHKEY:-$TAILSCALE_AUTHKEY}}"
+
+          if [ -z "$HOST" ] || [ -z "$USER" ] || { [ -z "$KEY" ] && [ -z "$KEY_B64" ]; }; then
+            echo "::warning::Skipping deploy: missing SWARM host/user/key secret. Provide SWARM_SSH_PRIVATE_KEY or SWARM_SSH_PRIVATE_KEY_B64 (fallbacks also supported)."
+            echo "deploy_enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          USE_TAILSCALE="false"
+          if [[ "$HOST" =~ ^100\. ]] || [[ "$HOST" == *.ts.net ]]; then
+            USE_TAILSCALE="true"
+            if [ -z "$TAILSCALE_KEY" ]; then
+              echo "::warning::Skipping deploy: host looks like tailnet (${HOST}) but TS_OAUTH_SECRET is missing."
+              echo "deploy_enabled=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "deploy_enabled=true" >> "$GITHUB_OUTPUT"
+          echo "swarm_host=$HOST" >> "$GITHUB_OUTPUT"
+          echo "swarm_user=$USER" >> "$GITHUB_OUTPUT"
+          echo "swarm_port=$PORT" >> "$GITHUB_OUTPUT"
+          echo "use_tailscale=$USE_TAILSCALE" >> "$GITHUB_OUTPUT"
+
+      - name: Connect to Tailscale
+        if: steps.resolve.outputs.deploy_enabled == 'true' && steps.resolve.outputs.use_tailscale == 'true'
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          hostname: gha-observer-admin-deploy
+
+      - name: Setup SSH key
+        if: steps.resolve.outputs.deploy_enabled == 'true'
+        env:
+          SWARM_SSH_PRIVATE_KEY: ${{ secrets.SWARM_SSH_PRIVATE_KEY }}
+          SWARM_SSH_KEY: ${{ secrets.SWARM_SSH_KEY }}
+          SWARM_SSH_PRIVATE_KEY_B64: ${{ secrets.SWARM_SSH_PRIVATE_KEY_B64 }}
+          SWARM_SSH_KEY_B64: ${{ secrets.SWARM_SSH_KEY_B64 }}
+        run: |
+          KEY_RAW="${SWARM_SSH_KEY:-$SWARM_SSH_PRIVATE_KEY}"
+          KEY_B64_RAW="${SWARM_SSH_PRIVATE_KEY_B64:-$SWARM_SSH_KEY_B64}"
+          KEY="${KEY_RAW//$'\r'/}"
+          KEY_B64="${KEY_B64_RAW//$'\r'/}"
+
+          KEY="${KEY#\"}"
+          KEY="${KEY%\"}"
+          KEY="${KEY#\'}"
+          KEY="${KEY%\'}"
+
+          KEY_B64="${KEY_B64#\"}"
+          KEY_B64="${KEY_B64%\"}"
+          KEY_B64="${KEY_B64#\'}"
+          KEY_B64="${KEY_B64%\'}"
+
+          mkdir -p ~/.ssh
+
+          if [[ "$KEY" =~ ^\$\{.*\}$ ]]; then
+            echo "::error::SSH key secret appears to be a placeholder expression ($KEY), not a private key. Paste the actual key value."
+            exit 1
+          fi
+
+          if [[ "$KEY" == ssh-rsa* ]] || [[ "$KEY" == ssh-ed25519* ]] || [[ "$KEY" == ecdsa-sha2-* ]]; then
+            echo "::error::SSH key secret appears to be a PUBLIC key. Use the PRIVATE key content instead."
+            exit 1
+          fi
+
+          if [[ "$KEY" == *"BEGIN "*"PRIVATE KEY"* ]]; then
+            if [[ "$KEY" == *"\\n"* ]]; then
+              printf '%b\n' "$KEY" > ~/.ssh/swarm_key
+            else
+              printf '%s\n' "$KEY" > ~/.ssh/swarm_key
+            fi
+          elif [ -n "$KEY_B64" ]; then
+            KEY_B64_CLEAN="$(printf '%s' "$KEY_B64" | tr -d '[:space:]')"
+            if ! printf '%s' "$KEY_B64_CLEAN" | base64 -d > ~/.ssh/swarm_key 2>/dev/null; then
+              echo "::error::Invalid SWARM_SSH_PRIVATE_KEY_B64 value. It must be base64 of the private key file content."
+              exit 1
+            fi
+          else
+            if ! printf '%s' "$KEY" | base64 -d > ~/.ssh/swarm_key 2>/dev/null; then
+              KEY_B64_CLEAN="$(printf '%s' "$KEY" | tr -d '[:space:]')"
+              if ! printf '%s' "$KEY_B64_CLEAN" | base64 -d > ~/.ssh/swarm_key 2>/dev/null; then
+                echo "::error::Invalid SSH key secret format. Accepted formats: raw private key (multiline or with literal \\n) or base64-encoded private key."
+                exit 1
+              fi
+            fi
+          fi
+
+          chmod 600 ~/.ssh/swarm_key
+
+          if ! ssh-keygen -y -f ~/.ssh/swarm_key >/dev/null 2>&1; then
+            echo "::error::SSH private key is invalid or encrypted. Use an unencrypted deploy key and ensure secret formatting is correct."
+            exit 1
+          fi
+
+      - name: Roll service to built image digest
+        if: steps.resolve.outputs.deploy_enabled == 'true'
+        env:
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
+        run: |
+          ssh -i ~/.ssh/swarm_key -p "${{ steps.resolve.outputs.swarm_port }}" -o StrictHostKeyChecking=no \
+            "${{ steps.resolve.outputs.swarm_user }}@${{ steps.resolve.outputs.swarm_host }}" \
+            "sudo docker service inspect ${SWARM_SERVICE} >/dev/null && sudo docker service update --with-registry-auth --force --image ${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST} ${SWARM_SERVICE}"
+
+      - name: Verify deployed service image digest
+        if: steps.resolve.outputs.deploy_enabled == 'true'
+        env:
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
+        run: |
+          ssh -i ~/.ssh/swarm_key -p "${{ steps.resolve.outputs.swarm_port }}" -o StrictHostKeyChecking=no \
+            "${{ steps.resolve.outputs.swarm_user }}@${{ steps.resolve.outputs.swarm_host }}" \
+            bash -s -- "${SWARM_SERVICE}" "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" <<'REMOTE'
+          set -euo pipefail
+          SERVICE="$1"
+          EXPECTED_IMAGE="$2"
+          ACTUAL_IMAGE="$(sudo docker service inspect "$SERVICE" --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}')"
+
+          echo "Expected image: $EXPECTED_IMAGE"
+          echo "Actual image:   $ACTUAL_IMAGE"
+
+          if [ "$ACTUAL_IMAGE" != "$EXPECTED_IMAGE" ]; then
+            echo "::error::Deploy verification failed for $SERVICE: image mismatch."
+            exit 1
+          fi
+          REMOTE
